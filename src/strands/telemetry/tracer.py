@@ -209,12 +209,14 @@ class Tracer:
 
         span.add_event(event_name, attributes=event_attributes)
 
-    def _get_event_name_for_message(self, message: Message) -> str:
+    def _get_event_name_for_message(self, message: Message) -> Optional[str]:
         """Determine the appropriate OpenTelemetry event name for a message.
 
         According to OpenTelemetry semantic conventions v1.36.0, messages containing tool results
         should be labeled as 'gen_ai.tool.message' regardless of their role field.
         This ensures proper categorization of tool responses in traces.
+
+        In v1.37.0, individual message events are replaced by structured attributes.
 
         Note: The GenAI namespace is experimental and may change in future versions.
 
@@ -224,7 +226,7 @@ class Tracer:
             message: The message to determine the event name for
 
         Returns:
-            The OpenTelemetry event name (e.g., 'gen_ai.user.message', 'gen_ai.tool.message')
+            The OpenTelemetry event name (e.g., 'gen_ai.user.message', 'gen_ai.tool.message') or None for v1.37.0
         """
         # Check if the message contains a tool result
         has_tool_result = any("toolResult" in content_block for content_block in message.get("content", []))
@@ -259,13 +261,45 @@ class Tracer:
         # Add additional kwargs as attributes
         attributes.update({k: v for k, v in kwargs.items() if isinstance(v, (str, int, float, bool))})
 
+        # v1.37.0: Add structured input messages attribute
+        if self.conventions.should_use_structured_attributes():
+            # Convert messages to structured format for v1.37.0
+            structured_messages = []
+            for message in messages:
+                structured_msg = {
+                    "role": message.get("role", "user"),
+                    "parts": []
+                }
+                
+                for content_block in message.get("content", []):
+                    if "text" in content_block:
+                        structured_msg["parts"].append({
+                            "type": "text",
+                            "content": content_block["text"]
+                        })
+                    elif "toolResult" in content_block:
+                        structured_msg["parts"].append({
+                            "type": "tool_call_response",
+                            "result": serialize(content_block["toolResult"])
+                        })
+                
+                structured_messages.append(structured_msg)
+            
+            attributes[self.conventions.get_input_messages_attribute()] = serialize(structured_messages)
+
         span = self._start_span("chat", parent_span, attributes=attributes, span_kind=trace_api.SpanKind.CLIENT)
-        for message in messages:
-            self._add_event(
-                span,
-                self._get_event_name_for_message(message),
-                {"content": serialize(message["content"])},
-            )
+        
+        # v1.36.0: Add events for each message
+        if not self.conventions.should_use_structured_attributes():
+            for message in messages:
+                event_name = self._get_event_name_for_message(message)
+                if event_name:  # event_name can be None in v1.37.0
+                    self._add_event(
+                        span,
+                        event_name,
+                        {"content": serialize(message["content"])},
+                    )
+        
         return span
 
     def end_model_invoke_span(
@@ -290,11 +324,33 @@ class Tracer:
             "gen_ai.usage.cache_write_input_tokens": usage.get("cacheWriteInputTokens", 0),
         }
 
-        self._add_event(
-            span,
-            self.conventions.get_choice_event_name(),
-            event_attributes={"finish_reason": str(stop_reason), "message": serialize(message["content"])},
-        )
+        # v1.37.0: Add structured output messages attribute
+        if self.conventions.should_use_structured_attributes():
+            structured_output = [{
+                "role": "assistant",
+                "parts": [{
+                    "type": "text",
+                    "content": serialize(message["content"])
+                }],
+                "finish_reason": str(stop_reason)
+            }]
+            attributes[self.conventions.get_output_messages_attribute()] = serialize(structured_output)
+            
+            # Add operation details event for v1.37.0
+            self._add_event(
+                span,
+                self.conventions.get_operation_details_event(),
+                event_attributes={"finish_reason": str(stop_reason), "message": serialize(message["content"])},
+            )
+        else:
+            # v1.36.0: Add choice event
+            choice_event = self.conventions.get_choice_event_name()
+            if choice_event:
+                self._add_event(
+                    span,
+                    choice_event,
+                    event_attributes={"finish_reason": str(stop_reason), "message": serialize(message["content"])},
+                )
 
         self._end_span(span, attributes, error)
 
@@ -322,15 +378,19 @@ class Tracer:
         span_name = f"execute_tool {tool['name']}"
         span = self._start_span(span_name, parent_span, attributes=attributes, span_kind=trace_api.SpanKind.INTERNAL)
 
-        self._add_event(
-            span,
-            self.conventions.get_event_name("tool", True),
-            event_attributes={
-                "role": "tool",
-                "content": serialize(tool["input"]),
-                "id": tool["toolUseId"],
-            },
-        )
+        # v1.36.0: Add tool message event
+        if not self.conventions.should_use_structured_attributes():
+            tool_event = self.conventions.get_event_name("tool", True)
+            if tool_event:
+                self._add_event(
+                    span,
+                    tool_event,
+                    event_attributes={
+                        "role": "tool",
+                        "content": serialize(tool["input"]),
+                        "id": tool["toolUseId"],
+                    },
+                )
 
         return span
 
