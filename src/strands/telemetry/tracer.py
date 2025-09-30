@@ -18,6 +18,7 @@ from ..types.content import ContentBlock, Message, Messages
 from ..types.streaming import StopReason, Usage
 from ..types.tools import ToolResult, ToolUse
 from ..types.traces import AttributeValue
+from .conventions import GenAIConventions
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class Tracer:
         self.service_name = __name__
         self.tracer_provider: Optional[trace_api.TracerProvider] = None
         self.tracer_provider = trace_api.get_tracer_provider()
+        self.conventions = GenAIConventions()
         self.tracer = self.tracer_provider.get_tracer(self.service_name)
         ThreadingInstrumentor().instrument()
 
@@ -225,11 +227,8 @@ class Tracer:
             The OpenTelemetry event name (e.g., 'gen_ai.user.message', 'gen_ai.tool.message')
         """
         # Check if the message contains a tool result
-        for content_block in message.get("content", []):
-            if "toolResult" in content_block:
-                return "gen_ai.tool.message"
-
-        return f"gen_ai.{message['role']}.message"
+        has_tool_result = any("toolResult" in content_block for content_block in message.get("content", []))
+        return self.conventions.get_event_name(message.get("role", "user"), has_tool_result)
 
     def start_model_invoke_span(
         self,
@@ -250,7 +249,7 @@ class Tracer:
             The created span, or None if tracing is not enabled.
         """
         attributes: Dict[str, AttributeValue] = {
-            "gen_ai.system": "strands-agents",
+            self.conventions.get_system_attribute(): "strands-agents",
             "gen_ai.operation.name": "chat",
         }
 
@@ -293,7 +292,7 @@ class Tracer:
 
         self._add_event(
             span,
-            "gen_ai.choice",
+            self.conventions.get_choice_event_name(),
             event_attributes={"finish_reason": str(stop_reason), "message": serialize(message["content"])},
         )
 
@@ -312,7 +311,7 @@ class Tracer:
         """
         attributes: Dict[str, AttributeValue] = {
             "gen_ai.operation.name": "execute_tool",
-            "gen_ai.system": "strands-agents",
+            self.conventions.get_system_attribute(): "strands-agents",
             "gen_ai.tool.name": tool["name"],
             "gen_ai.tool.call.id": tool["toolUseId"],
         }
@@ -325,7 +324,7 @@ class Tracer:
 
         self._add_event(
             span,
-            "gen_ai.tool.message",
+            self.conventions.get_event_name("tool", True),
             event_attributes={
                 "role": "tool",
                 "content": serialize(tool["input"]),
@@ -358,7 +357,7 @@ class Tracer:
 
             self._add_event(
                 span,
-                "gen_ai.choice",
+                self.conventions.get_choice_event_name(),
                 event_attributes={
                     "message": serialize(tool_result.get("content")),
                     "id": tool_result.get("toolUseId", ""),
@@ -429,7 +428,7 @@ class Tracer:
 
         if tool_result_message:
             event_attributes["tool.result"] = serialize(tool_result_message["content"])
-        self._add_event(span, "gen_ai.choice", event_attributes=event_attributes)
+        self._add_event(span, self.conventions.get_choice_event_name(), event_attributes=event_attributes)
         self._end_span(span, attributes, error)
 
     def start_agent_span(
@@ -455,7 +454,7 @@ class Tracer:
             The created span, or None if tracing is not enabled.
         """
         attributes: Dict[str, AttributeValue] = {
-            "gen_ai.system": "strands-agents",
+            self.conventions.get_system_attribute(): "strands-agents",
             "gen_ai.agent.name": agent_name,
             "gen_ai.operation.name": "invoke_agent",
         }
@@ -504,7 +503,7 @@ class Tracer:
         if response:
             self._add_event(
                 span,
-                "gen_ai.choice",
+                self.conventions.get_choice_event_name(),
                 event_attributes={"message": str(response), "finish_reason": str(response.stop_reason)},
             )
 
@@ -531,7 +530,7 @@ class Tracer:
     ) -> Span:
         """Start a new span for swarm invocation."""
         attributes: Dict[str, AttributeValue] = {
-            "gen_ai.system": "strands-agents",
+            self.conventions.get_system_attribute(): "strands-agents",
             "gen_ai.agent.name": instance,
             "gen_ai.operation.name": f"invoke_{instance}",
         }
@@ -540,7 +539,7 @@ class Tracer:
         content = serialize(task) if isinstance(task, list) else task
         self._add_event(
             span,
-            "gen_ai.user.message",
+            self.conventions.get_event_name("user", False),
             event_attributes={"content": content},
         )
 
@@ -555,7 +554,7 @@ class Tracer:
         if result:
             self._add_event(
                 span,
-                "gen_ai.choice",
+                self.conventions.get_choice_event_name(),
                 event_attributes={"message": result},
             )
 
